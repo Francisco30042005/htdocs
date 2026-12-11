@@ -1,11 +1,12 @@
 <?php
 /*
   PANEL DE ADMINISTRACIÓN (index.php?p=admin). Solo para administradores.
-  Cuatro pestañas, según &seccion= en la URL:
+  Pestañas, según &seccion= en la URL:
     productos   (la de por defecto) crear, editar y borrar productos, con su foto
     cupones     crear cupones de descuento y activarlos o desactivarlos
     categorias  crear, renombrar y borrar categorías
-    pedidos     ver los pedidos de los clientes y cambiar su estado
+    pedidos     ver los pedidos de los clientes y cambiar su estado (solo los cambios permitidos)
+    mensajes    las consultas del formulario de Conócenos
     publicidad  aprobar o rechazar los anuncios de los clientes y crear anuncios propios
 
   Primero se procesan los formularios (todos llevan el token de seguridad y, al
@@ -17,7 +18,7 @@ if (!es_admin()) {
 }
 
 $seccion = $_GET['seccion'] ?? 'productos';
-if (!in_array($seccion, ['productos', 'cupones', 'categorias', 'pedidos', 'publicidad'])) {
+if (!in_array($seccion, ['productos', 'cupones', 'categorias', 'pedidos', 'mensajes', 'publicidad'])) {
     $seccion = 'productos';
 }
 $accion = $_POST['accion_admin'] ?? '';
@@ -197,14 +198,31 @@ if ($accion === 'borrar_categoria') {
    FORMULARIOS: PEDIDOS
    ========================================================================== */
 
-// Cambiar el estado de un pedido (pendiente, enviado, entregado o cancelado)
+// Cambiar el estado de un pedido. cambiar_estado_pedido() (funciones.php) solo deja hacer
+// los cambios con sentido (ver SIGUIENTES_ESTADOS) y, al cancelar, devuelve las unidades al stock.
 if ($accion === 'cambiar_estado') {
-    $estado = $_POST['estado'] ?? '';
-    if (isset(ESTADOS_PEDIDO[$estado])) {
-        ejecutar("UPDATE pedidos SET estado = ? WHERE id = ?", [$estado, (int) ($_POST['id'] ?? 0)]);
-        $_SESSION['mensaje_admin'] = 'Pedido #' . (int) $_POST['id'] . ' marcado como «' . $estado . '».';
-    }
+    $_SESSION['mensaje_admin'] = cambiar_estado_pedido((int) ($_POST['id'] ?? 0), $_POST['estado'] ?? '');
     header('Location: index.php?p=admin&seccion=pedidos');
+    exit;
+}
+
+
+/* ==========================================================================
+   FORMULARIOS: MENSAJES (consultas de Conócenos)
+   ========================================================================== */
+
+// Marcar una consulta como atendida (o volver a dejarla pendiente)
+if ($accion === 'atender_consulta') {
+    ejecutar("UPDATE consultas SET atendida = NOT atendida WHERE id = ?", [(int) ($_POST['id'] ?? 0)]);
+    header('Location: index.php?p=admin&seccion=mensajes');
+    exit;
+}
+
+// Borrar una consulta
+if ($accion === 'borrar_consulta') {
+    ejecutar("DELETE FROM consultas WHERE id = ?", [(int) ($_POST['id'] ?? 0)]);
+    $_SESSION['mensaje_admin'] = 'Mensaje borrado.';
+    header('Location: index.php?p=admin&seccion=mensajes');
     exit;
 }
 
@@ -286,6 +304,10 @@ if ($seccion === 'pedidos') {
     // Del más nuevo al más antiguo, con el nombre de usuario del cliente
     $pedidos = consultar("SELECT pe.*, u.usuario FROM pedidos pe JOIN usuarios u ON u.id = pe.usuario_id ORDER BY pe.fecha DESC");
 }
+if ($seccion === 'mensajes') {
+    // Primero los que faltan por atender, del más nuevo al más antiguo
+    $consultas = consultar("SELECT * FROM consultas ORDER BY atendida, fecha DESC");
+}
 
 if ($seccion === 'publicidad') {
     // Primero los pendientes de revisar, después del más nuevo al más antiguo
@@ -294,8 +316,11 @@ if ($seccion === 'publicidad') {
 }
 
 // En la pestaña Publicidad se ve cuántos anuncios faltan por revisar
+// y en Mensajes, cuántas consultas faltan por atender
 $pendientes = consultar("SELECT COUNT(*) AS total FROM anuncios WHERE estado = 'pendiente'")[0]['total'];
+$sin_atender = consultar("SELECT COUNT(*) AS total FROM consultas WHERE atendida = 0")[0]['total'];
 $pestanas = ['productos' => 'Productos', 'cupones' => 'Cupones', 'categorias' => 'Categorías', 'pedidos' => 'Pedidos',
+             'mensajes' => 'Mensajes' . ($sin_atender ? " ($sin_atender)" : ''),
              'publicidad' => 'Publicidad' . ($pendientes ? " ($pendientes)" : '')];
 
 mostrar_migas_de_pan([
@@ -546,12 +571,12 @@ mostrar_migas_de_pan([
                 <div class="table-responsive mb-5">
                     <table class="table table-light table-borderless table-hover mb-0">
                         <thead class="thead-dark">
-                            <tr><th>Pedido</th><th>Fecha</th><th>Cliente</th><th>Productos</th><th class="text-right">Total</th><th>Estado</th></tr>
+                            <tr><th>Pedido</th><th>Fecha</th><th>Cliente</th><th>Productos</th><th class="text-right">Total</th><th>Pago</th><th>Estado</th></tr>
                         </thead>
                         <tbody>
                             <?php foreach ($pedidos as $pedido): ?>
                             <tr>
-                                <td class="align-middle"><b>#<?= $pedido['id'] ?></b></td>
+                                <td class="align-middle"><a class="text-dark" href="index.php?p=pedido&amp;id=<?= $pedido['id'] ?>" title="Ver el pedido"><b>#<?= $pedido['id'] ?></b></a></td>
                                 <td class="align-middle text-nowrap"><?= date('d/m/Y H:i', strtotime($pedido['fecha'])) ?></td>
                                 <td class="align-middle">
                                     <?= escapar_html($pedido['usuario']) ?><br>
@@ -567,17 +592,69 @@ mostrar_migas_de_pan([
                                 </td>
                                 <td class="align-middle text-right text-nowrap"><?= formatear_precio($pedido['total']) ?></td>
                                 <td class="align-middle">
-                                    <!-- Cambiar el estado: se elige en la lista y se pulsa Guardar -->
-                                    <form action="index.php?p=admin&amp;seccion=pedidos" method="post" class="form-inline flex-nowrap">
-                                        <input type="hidden" name="accion_admin" value="cambiar_estado">
+                                    <?php mostrar_estado_pago($pedido['estado_pago']); ?><br>
+                                    <small class="text-muted"><?= $pedido['metodo_pago'] === 'stripe' ? 'Stripe' : 'Simulado' ?></small>
+                                </td>
+                                <td class="align-middle">
+                                    <?php mostrar_estado_pedido($pedido['estado']); ?>
+                                    <!-- Solo se ofrecen los cambios permitidos desde el estado actual -->
+                                    <?php foreach (SIGUIENTES_ESTADOS[$pedido['estado']] as $siguiente): ?>
+                                        <?php if ($siguiente === 'enviado' && $pedido['estado_pago'] !== 'pagado') continue; // sin pagar no se envía ?>
+                                        <form action="index.php?p=admin&amp;seccion=pedidos" method="post" class="d-inline"
+                                              <?= $siguiente === 'cancelado' ? 'onsubmit="return confirm(\'¿Cancelar el pedido? Las unidades vuelven al stock.\');"' : '' ?>>
+                                            <input type="hidden" name="accion_admin" value="cambiar_estado">
+                                            <input type="hidden" name="token_csrf" value="<?= escapar_html($token) ?>">
+                                            <input type="hidden" name="id" value="<?= $pedido['id'] ?>">
+                                            <input type="hidden" name="estado" value="<?= $siguiente ?>">
+                                            <button type="submit" class="btn btn-sm <?= $siguiente === 'cancelado' ? 'btn-outline-danger' : 'btn-outline-dark' ?> mt-1">
+                                                <?= ['enviado' => 'Marcar enviado', 'entregado' => 'Marcar entregado', 'cancelado' => 'Cancelar'][$siguiente] ?>
+                                            </button>
+                                        </form>
+                                    <?php endforeach; ?>
+                                </td>
+                            </tr>
+                            <?php endforeach; ?>
+                        </tbody>
+                    </table>
+                </div>
+                <?php endif; ?>
+
+            <?php elseif ($seccion === 'mensajes'): ?>
+                <!-- Consultas del formulario de Conócenos -->
+                <h4 class="mb-3">Mensajes de clientes (<?= count($consultas) ?>)</h4>
+                <?php if (!$consultas): ?>
+                    <p>Todavía no hay mensajes.</p>
+                <?php else: ?>
+                <div class="table-responsive mb-5">
+                    <table class="table table-light table-borderless table-hover mb-0">
+                        <thead class="thead-dark">
+                            <tr><th>Fecha</th><th>Remitente</th><th>Mensaje</th><th>Estado</th><th>Acciones</th></tr>
+                        </thead>
+                        <tbody>
+                            <?php foreach ($consultas as $consulta): ?>
+                            <tr>
+                                <td class="align-middle text-nowrap"><?= date('d/m/Y H:i', strtotime($consulta['fecha'])) ?></td>
+                                <td class="align-middle">
+                                    <?= escapar_html($consulta['nombre'] . ' ' . $consulta['apellidos']) ?><br>
+                                    <small><a class="text-primary" href="mailto:<?= escapar_html($consulta['email']) ?>"><?= escapar_html($consulta['email']) ?></a>
+                                        · <?= escapar_html($consulta['telefono']) ?></small>
+                                </td>
+                                <td class="align-middle small"><?= nl2br(escapar_html($consulta['comentarios'] ?: '(sin comentarios)')) ?></td>
+                                <td class="align-middle">
+                                    <span class="badge badge-<?= $consulta['atendida'] ? 'success' : 'warning' ?> px-2 py-1"><?= $consulta['atendida'] ? 'Atendido' : 'Pendiente' ?></span>
+                                </td>
+                                <td class="align-middle text-nowrap">
+                                    <form action="index.php?p=admin&amp;seccion=mensajes" method="post" class="d-inline">
+                                        <input type="hidden" name="accion_admin" value="atender_consulta">
                                         <input type="hidden" name="token_csrf" value="<?= escapar_html($token) ?>">
-                                        <input type="hidden" name="id" value="<?= $pedido['id'] ?>">
-                                        <select name="estado" class="custom-select custom-select-sm mr-2">
-                                            <?php foreach (ESTADOS_PEDIDO as $estado => $color): ?>
-                                                <option value="<?= $estado ?>"<?= $estado === $pedido['estado'] ? ' selected' : '' ?>><?= ucfirst($estado) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                        <button type="submit" class="btn btn-sm btn-outline-dark">Guardar</button>
+                                        <input type="hidden" name="id" value="<?= $consulta['id'] ?>">
+                                        <button type="submit" class="btn btn-sm btn-outline-dark"><?= $consulta['atendida'] ? 'Marcar pendiente' : 'Marcar atendido' ?></button>
+                                    </form>
+                                    <form action="index.php?p=admin&amp;seccion=mensajes" method="post" class="d-inline" onsubmit="return confirm('¿Borrar este mensaje?');">
+                                        <input type="hidden" name="accion_admin" value="borrar_consulta">
+                                        <input type="hidden" name="token_csrf" value="<?= escapar_html($token) ?>">
+                                        <input type="hidden" name="id" value="<?= $consulta['id'] ?>">
+                                        <button type="submit" class="btn btn-sm btn-outline-danger" title="Borrar"><i class="fa fa-trash"></i></button>
                                     </form>
                                 </td>
                             </tr>

@@ -11,8 +11,10 @@ if (tiene_sesion_iniciada()) {
 $error_login = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // "bloqueado" vale 1 si la cuenta sigue bloqueada por demasiados fallos
+    // Se puede entrar con el nombre de usuario o con el correo electrónico
+    $escrito = trim($_POST['usuario'] ?? '');
     $usuario = consultar("SELECT id, usuario, contrasena, rol, bloqueado_hasta > NOW() AS bloqueado
-                          FROM usuarios WHERE usuario = ?", [trim($_POST['usuario'] ?? '')])[0] ?? null;
+                          FROM usuarios WHERE usuario = ? OR email = ?", [$escrito, $escrito])[0] ?? null;
     $escrita = $_POST['contrasena'] ?? '';
 
     if ($usuario && $usuario['bloqueado']) {
@@ -67,13 +69,13 @@ mostrar_migas_de_pan([
                         <form action="index.php?p=login" method="post">
                             <input type="hidden" name="accion_sesion" value="entrar">
                             <div class="form-group">
-                                <label for="usuario">Usuario</label>
+                                <label for="usuario">Usuario o correo electrónico</label>
                                 <div class="input-group">
                                     <div class="input-group-prepend">
                                         <span class="input-group-text"><i class="fa fa-user"></i></span>
                                     </div>
-                                    <input type="text" class="form-control" id="usuario" name="usuario" maxlength="50" required autofocus
-                                           placeholder="Tu nombre de usuario" autocomplete="username" value="<?= escapar_html($_POST['usuario'] ?? '') ?>">
+                                    <input type="text" class="form-control" id="usuario" name="usuario" maxlength="100" required autofocus
+                                           placeholder="Tu usuario o tu correo" autocomplete="username" value="<?= escapar_html($_POST['usuario'] ?? '') ?>">
                                 </div>
                             </div>
                             <div class="form-group">

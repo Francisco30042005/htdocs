@@ -9,8 +9,8 @@
     4. Productos           productos, categorías, fotos, estrellas y tarjeta de producto
     5. Carrito y cupones   el carrito se guarda en $_SESSION['carrito'] = [id_producto => cantidad]
     6. Usuarios            quién ha iniciado sesión y el token de seguridad de los formularios
-    7. Pagos con Stripe    crear el pago y finalizar la compra (guarda el pedido)
-    8. Pedidos             estados de un pedido y sus productos
+    7. Compra y pagos      crear el pedido, pago simulado y pago con Stripe
+    8. Pedidos             estados de un pedido (y cuáles se pueden cambiar) y sus productos
     9. Favoritos           el corazón de los productos
    10. Publicidad          anuncios de clientes y de la tienda
    11. Correo              enviar correos con Gmail (formulario de Conócenos)
@@ -149,15 +149,29 @@ function guardar_cookie(string $nombre, string $valor): void
 const SQL_PRODUCTOS = "SELECT p.*, (SELECT ROUND(AVG(r.puntuacion), 1) FROM resenas r WHERE r.producto_id = p.id) AS valoracion
                        FROM productos p";
 
+/*
+  Ordenaciones del catálogo: clave de la URL (&orden=...) => [texto de la lista, ORDER BY].
+  Solo se usan estas: lo que llega por la URL nunca se mete directamente en el SQL.
+  COALESCE(NULLIF(precio_rebajado, 0), precio) = el precio que se cobra (el rebajado si lo tiene).
+*/
+const ORDENES_PRODUCTOS = [
+    'novedades'   => ['Novedades', 'p.id DESC'],
+    'precio_asc'  => ['Precio: de menor a mayor', 'COALESCE(NULLIF(p.precio_rebajado, 0), p.precio) ASC'],
+    'precio_desc' => ['Precio: de mayor a menor', 'COALESCE(NULLIF(p.precio_rebajado, 0), p.precio) DESC'],
+    'nombre'      => ['Nombre (A-Z)', 'p.nombre ASC'],
+    'valoracion'  => ['Mejor valorados', 'valoracion DESC, p.id DESC'],
+];
+
 /**
- * Productos de la tienda, del más nuevo al más antiguo. Todos los filtros son opcionales:
+ * Productos de la tienda (por defecto, del más nuevo al más antiguo). Todos los filtros son opcionales:
  *   obtener_productos()                              todos
  *   obtener_productos(rebajados: true, limite: 8)    los 8 últimos rebajados
  *   obtener_productos(busqueda: 'mando')             los que contienen "mando"
  *   obtener_productos(categoria: 3)                  los de la categoría 3
  *   obtener_productos(excluir: 7)                    todos menos el producto 7
+ *   obtener_productos(orden: 'precio_asc')           ordenados por precio (ver ORDENES_PRODUCTOS)
  */
-function obtener_productos(bool $rebajados = false, string $busqueda = '', ?int $categoria = null, ?int $limite = null, ?int $excluir = null): array
+function obtener_productos(bool $rebajados = false, string $busqueda = '', ?int $categoria = null, ?int $limite = null, ?int $excluir = null, string $orden = 'novedades'): array
 {
     $sql = SQL_PRODUCTOS . " WHERE 1 = 1";
     $valores = [];
@@ -177,7 +191,7 @@ function obtener_productos(bool $rebajados = false, string $busqueda = '', ?int 
         $sql .= " AND id <> ?";
         $valores[] = $excluir;
     }
-    $sql .= " ORDER BY id DESC";
+    $sql .= " ORDER BY " . (ORDENES_PRODUCTOS[$orden] ?? ORDENES_PRODUCTOS['novedades'])[1];
     if ($limite !== null) {
         $sql .= " LIMIT " . (int) $limite;
     }
@@ -258,15 +272,20 @@ function mostrar_tarjeta_producto(array $producto): void
     <div class="product-item bg-light mb-4">
         <div class="product-img position-relative overflow-hidden">
             <img class="img-fluid w-100" src="<?= escapar_html(obtener_imagen_producto($producto)) ?>" alt="<?= escapar_html($producto['nombre']) ?>">
-            <?php if ($rebajado): ?>
+            <?php if ($producto['existencias'] <= 0): ?>
+                <span class="badge badge-danger position-absolute px-2 py-1" style="top: 10px; right: 10px; z-index: 1;">Agotado</span>
+            <?php elseif ($rebajado): ?>
                 <span class="badge badge-primary text-dark position-absolute px-2 py-1" style="top: 10px; right: 10px; z-index: 1;">Rebajado</span>
             <?php endif; ?>
             <div class="product-action">
+                <?php if ($producto['existencias'] > 0): // si está agotado no se ofrece añadirlo ?>
                 <form class="d-inline" action="index.php?p=carrito" method="post">
                     <input type="hidden" name="accion" value="anadir">
+                    <?= campo_csrf() ?>
                     <input type="hidden" name="id" value="<?= (int) $producto['id'] ?>">
                     <button type="submit" class="btn btn-outline-dark btn-square" title="Añadir al carrito"><i class="fa fa-shopping-cart"></i></button>
                 </form>
+                <?php endif; ?>
                 <a class="btn btn-outline-dark btn-square" href="<?= escapar_html($url) ?>" title="Ver producto"><i class="fa fa-search"></i></a>
                 <?php mostrar_boton_favorito($producto, 'btn btn-outline-dark btn-square'); ?>
             </div>
@@ -305,14 +324,107 @@ function contar_unidades_carrito(): int
     return array_sum($_SESSION['carrito'] ?? []);
 }
 
-/** Cambia la cantidad de un producto del carrito (0 o menos = se quita). */
-function cambiar_cantidad_carrito(int $id, int $cantidad): void
+/**
+ * Añade unidades de un producto al carrito, sin pasar de las existencias.
+ * Devuelve '' si se ha añadido todo, o el aviso que hay que enseñar al cliente.
+ */
+function anadir_al_carrito(int $id, string $cantidad): string
 {
-    if ($cantidad > 0) {
-        $_SESSION['carrito'][$id] = $cantidad;
+    $producto = obtener_producto($id);
+    if (!$producto) {
+        return 'Ese producto no existe.';
+    }
+    if (!ctype_digit($cantidad) || (int) $cantidad < 1) { // ctype_digit: solo cifras (ni "-2" ni "abc")
+        return 'La cantidad tiene que ser un número entero mayor que 0.';
+    }
+    $existencias = (int) $producto['existencias'];
+    if ($existencias === 0) {
+        return '«' . $producto['nombre'] . '» está agotado.';
+    }
+    $nueva = ($_SESSION['carrito'][$id] ?? 0) + (int) $cantidad;
+    if ($nueva > $existencias) {
+        $_SESSION['carrito'][$id] = $existencias;
+        return 'Solo quedan ' . $existencias . ' unidades de «' . $producto['nombre'] . '»: tienes ' . $existencias . ' en el carrito.';
+    }
+    $_SESSION['carrito'][$id] = $nueva;
+    return '';
+}
+
+/**
+ * Cambia la cantidad de un producto del carrito (0 = se quita), sin pasar de las existencias.
+ * $cantidad llega como texto del formulario. Devuelve '' o el aviso para el cliente.
+ */
+function cambiar_cantidad_carrito(int $id, string $cantidad): string
+{
+    $producto = obtener_producto($id);
+    if (!$producto || $cantidad === '0') {
+        unset($_SESSION['carrito'][$id]);
+        return '';
+    }
+    if (!ctype_digit($cantidad)) {
+        return 'La cantidad de «' . $producto['nombre'] . '» no es válida: se mantiene la anterior.';
+    }
+    $existencias = (int) $producto['existencias'];
+    if ((int) $cantidad > $existencias) {
+        cambiar_a_existencias($id, $existencias);
+        return 'Solo quedan ' . $existencias . ' unidades de «' . $producto['nombre'] . '».';
+    }
+    $_SESSION['carrito'][$id] = (int) $cantidad;
+    return '';
+}
+
+/** Pone en el carrito tantas unidades como existencias quedan (0 = se quita). */
+function cambiar_a_existencias(int $id, int $existencias): void
+{
+    if ($existencias > 0) {
+        $_SESSION['carrito'][$id] = $existencias;
     } else {
         unset($_SESSION['carrito'][$id]);
     }
+}
+
+/**
+ * Por si el stock ha bajado desde que se añadió el producto (otro cliente lo ha comprado):
+ * deja en el carrito como mucho las unidades que quedan. Devuelve los avisos.
+ */
+function ajustar_carrito_al_stock(): array
+{
+    $avisos = [];
+    foreach ($_SESSION['carrito'] ?? [] as $id => $cantidad) {
+        $producto = obtener_producto($id);
+        if ($producto && $cantidad > $producto['existencias']) {
+            cambiar_a_existencias($id, (int) $producto['existencias']);
+            $avisos[] = $producto['existencias'] > 0
+                ? 'Solo quedan ' . $producto['existencias'] . ' unidades de «' . $producto['nombre'] . '»: hemos ajustado la cantidad.'
+                : '«' . $producto['nombre'] . '» se ha agotado y lo hemos quitado del carrito.';
+        }
+    }
+    return $avisos;
+}
+
+/** Importes del carrito: subtotal, % de descuento, descuento, envío y total (todo con precios de la BD). */
+function calcular_importes_carrito(): array
+{
+    $lineas = obtener_lineas_carrito();
+    $subtotal = round(array_sum(array_column($lineas, 'total')), 2);
+    $porcentaje = obtener_descuento_total();
+    $descuento = round($subtotal * $porcentaje / 100, 2);
+    $envio = $lineas ? GASTOS_ENVIO : 0;
+    return [
+        'lineas'     => $lineas,
+        'subtotal'   => $subtotal,
+        'porcentaje' => $porcentaje,
+        'descuento'  => $descuento,
+        'envio'      => $envio,
+        'total'      => round($subtotal - $descuento + $envio, 2),
+    ];
+}
+
+/** Vacía el carrito y quita los cupones (después de comprar). */
+function vaciar_carrito(): void
+{
+    $_SESSION['carrito'] = [];
+    $_SESSION['cupones'] = [];
 }
 
 /**
@@ -538,12 +650,131 @@ function tiene_token_csrf_valido(): bool
     return hash_equals(obtener_token_csrf(), $_POST['token_csrf'] ?? '');
 }
 
+/**
+ * Campo oculto con el token, para ponerlo en TODOS los formularios que cambian datos
+ * (carrito, favoritos, reseñas, Mi cuenta, panel...). Una web ajena no conoce el token,
+ * así que no puede enviar esos formularios en nombre del cliente (ataque CSRF).
+ * Uso dentro de un formulario: <?= campo_csrf() ?>
+ */
+function campo_csrf(): string
+{
+    return '<input type="hidden" name="token_csrf" value="' . escapar_html(obtener_token_csrf()) . '">';
+}
+
 
 /* ==========================================================================
-   7. PAGOS CON STRIPE
-   El cliente paga en la página de Stripe y vuelve a index.php?p=carrito&session_id=...
-   La clave secreta está en config-stripe.php (ese archivo no se sube a GitHub).
+   7. COMPRA Y PAGOS
+   Al pulsar "Confirmar pedido" el servidor crea el pedido con lo que hay en el carrito
+   (crear_pedido). Hay dos formas de pagar:
+     · simulado: el pedido queda pagado directamente (pago contra reembolso de prueba).
+     · stripe:   el pedido queda "pendiente de pago", el cliente paga en la página de Stripe
+                 (modo pruebas) y al volver el servidor pregunta a Stripe si de verdad está
+                 pagado (confirmar_pago_stripe). Si cancela o hay un error, el pedido se anula
+                 y se devuelven las existencias.
+   La clave secreta de Stripe está en config-stripe.php (ese archivo no se sube a GitHub).
    ========================================================================== */
+
+/** Formas de pago: clave => texto que ve el cliente. */
+const METODOS_PAGO = [
+    'simulado' => 'Pago simulado (contra reembolso)',
+    'stripe'   => 'Tarjeta con Stripe (modo pruebas)',
+];
+
+/** true si hay clave de Stripe en config-stripe.php. */
+function stripe_configurado(): bool
+{
+    return STRIPE_CLAVE_SECRETA !== '';
+}
+
+/**
+ * Crea el pedido con lo que hay en el carrito. Todo va en una TRANSACCIÓN: o se guarda
+ * todo (pedido, líneas y existencias) o no se guarda nada.
+ *   1. descuenta las existencias de cada producto (solo si quedan unidades suficientes),
+ *   2. guarda el pedido con los importes calculados aquí, con los precios de la base de datos,
+ *   3. guarda una línea por producto con su nombre y el precio de ese momento.
+ * $metodo: 'simulado' (queda pagado) o 'stripe' (queda pendiente de pago).
+ * Devuelve ['id' => id del pedido] o ['error' => mensaje].
+ */
+function crear_pedido(string $metodo): array
+{
+    global $conexion;
+    $importes = calcular_importes_carrito();
+    if (!$importes['lineas']) {
+        return ['error' => 'Tu carrito está vacío.'];
+    }
+    $direccion = obtener_direccion_envio();
+    if ($direccion === '') {
+        return ['error' => 'Falta una dirección de envío válida.'];
+    }
+    $id_usuario = $_SESSION['usuario']['id'];
+    $estado_pago = $metodo === 'stripe' ? 'pendiente' : 'pagado';
+
+    $conexion->begin_transaction();
+
+    // 1. Existencias. El "AND existencias >= ?" impide que el stock quede en negativo.
+    foreach ($importes['lineas'] as $linea) {
+        ejecutar("UPDATE productos SET existencias = existencias - ? WHERE id = ? AND existencias >= ?",
+                 [$linea['cantidad'], $linea['producto']['id'], $linea['cantidad']]);
+        if (consultar("SELECT ROW_COUNT() AS filas")[0]['filas'] != 1) { // ROW_COUNT() = filas cambiadas
+            $conexion->rollback();
+            return ['error' => 'No quedan unidades suficientes de «' . $linea['producto']['nombre'] . '». Revisa la cantidad.'];
+        }
+    }
+
+    // 2. El pedido
+    $guardado = ejecutar("INSERT INTO pedidos (usuario_id, total, descuento, envio, direccion, metodo_pago, estado_pago)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         [$id_usuario, $importes['total'], $importes['porcentaje'], $importes['envio'], $direccion, $metodo, $estado_pago]);
+    $id_pedido = consultar("SELECT LAST_INSERT_ID() AS id")[0]['id']; // id del pedido recién creado
+
+    // 3. Sus líneas
+    foreach ($importes['lineas'] as $linea) {
+        $guardado = $guardado && ejecutar("INSERT INTO pedido_lineas (pedido_id, producto_id, nombre, precio, cantidad) VALUES (?, ?, ?, ?, ?)",
+                                          [$id_pedido, $linea['producto']['id'], $linea['producto']['nombre'], $linea['precio'], $linea['cantidad']]);
+    }
+    if (!$guardado) {
+        $conexion->rollback(); // si falla cualquier INSERT, se deshace todo (también las existencias)
+        return ['error' => 'No se ha podido guardar el pedido. Inténtalo de nuevo.'];
+    }
+    $conexion->commit();
+    return ['id' => (int) $id_pedido];
+}
+
+/**
+ * Anula un pedido y devuelve sus unidades al stock (en una transacción).
+ * Solo hace algo si el pedido no estaba ya cancelado (así el stock no se devuelve dos veces).
+ * $estado_pago: si se indica, también cambia el estado del pago (por ejemplo 'cancelado' o 'error').
+ */
+function cancelar_pedido(int $id_pedido, ?string $estado_pago = null): bool
+{
+    global $conexion;
+    $conexion->begin_transaction();
+    ejecutar("UPDATE pedidos SET estado = 'cancelado', estado_pago = COALESCE(?, estado_pago) WHERE id = ? AND estado <> 'cancelado'",
+             [$estado_pago, $id_pedido]);
+    if (consultar("SELECT ROW_COUNT() AS filas")[0]['filas'] != 1) {
+        $conexion->rollback();
+        return false;
+    }
+    // Las líneas de productos que ya no existen (producto_id NULL) no devuelven nada
+    foreach (consultar("SELECT producto_id, cantidad FROM pedido_lineas WHERE pedido_id = ? AND producto_id IS NOT NULL", [$id_pedido]) as $linea) {
+        ejecutar("UPDATE productos SET existencias = existencias + ? WHERE id = ?", [$linea['cantidad'], $linea['producto_id']]);
+    }
+    $conexion->commit();
+    return true;
+}
+
+/**
+ * Antes de un pedido nuevo con Stripe, se anulan los pedidos del cliente que se quedaron
+ * esperando un pago que nunca llegó (por ejemplo, si cerró la página de Stripe sin pagar).
+ */
+function anular_pedidos_sin_pagar(): void
+{
+    $pendientes = consultar("SELECT id FROM pedidos WHERE usuario_id = ? AND estado_pago = 'pendiente' AND estado <> 'cancelado'",
+                            [$_SESSION['usuario']['id']]);
+    foreach ($pendientes as $pedido) {
+        cancelar_pedido($pedido['id'], 'cancelado');
+    }
+}
 
 /**
  * Llama a la API de Stripe y devuelve su respuesta como array.
@@ -566,100 +797,94 @@ function llamar_stripe(string $metodo, string $ruta, array $datos = []): array
     return json_decode($respuesta, true);
 }
 
-/**
- * Crea el pago en Stripe con los productos del carrito (con el descuento de los cupones)
- * y los gastos de envío. Devuelve la dirección de la página de pago, o un mensaje de error.
- */
-function crear_pago_stripe(): array
+/** Dirección de la tienda (por ejemplo http://localhost/Tienda/), para volver desde Stripe. */
+function obtener_url_tienda(): string
 {
-    $lineas = obtener_lineas_carrito();
-    if (!$lineas) {
-        return ['error' => 'Tu carrito está vacío.'];
-    }
-    // Antes de cobrar, comprobamos que hay unidades de todo
-    foreach ($lineas as $linea) {
-        if ($linea['cantidad'] > $linea['producto']['existencias']) {
-            return ['error' => 'No hay unidades suficientes de «' . $linea['producto']['nombre'] . '» (quedan '
-                . $linea['producto']['existencias'] . '). Cambia la cantidad y vuelve a intentarlo.'];
-        }
-    }
+    return 'http://' . $_SERVER['HTTP_HOST'] . rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\') . '/';
+}
 
-    // Cada producto con su precio ya descontado (Stripe trabaja en céntimos)
-    $porcentaje = obtener_descuento_total();
-    $productos = [];
-    foreach ($lineas as $linea) {
-        $precio = $linea['precio'] - $linea['precio'] * $porcentaje / 100;
-        $nombre = $linea['producto']['nombre'] . ($porcentaje ? " (−$porcentaje % con cupón)" : '');
-        $productos[] = [
-            'price_data' => ['currency' => 'eur', 'unit_amount' => (int) round($precio * 100), 'product_data' => ['name' => $nombre]],
-            'quantity'   => $linea['cantidad'],
-        ];
-    }
-    $productos[] = [
-        'price_data' => ['currency' => 'eur', 'unit_amount' => GASTOS_ENVIO * 100, 'product_data' => ['name' => 'Gastos de envío']],
-        'quantity'   => 1,
-    ];
-
-    // Dirección de la tienda (p. ej. http://localhost/Tienda/) para volver desde Stripe
-    $web = 'http://' . $_SERVER['HTTP_HOST'] . rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\') . '/';
+/**
+ * Crea el pago en Stripe para un pedido ya guardado y devuelve ['url' => página de pago]
+ * o ['error' => mensaje]. Se cobra exactamente el total del pedido (en céntimos):
+ * una línea con los productos (ya con el descuento) y otra con los gastos de envío.
+ */
+function crear_pago_stripe(int $id_pedido): array
+{
+    $pedido = consultar("SELECT * FROM pedidos WHERE id = ?", [$id_pedido])[0];
+    $productos = round($pedido['total'] - $pedido['envio'], 2);
+    $web = obtener_url_tienda();
 
     $pago = llamar_stripe('POST', 'checkout/sessions', [
-        'mode'        => 'payment',
-        'locale'      => 'es',
-        'line_items'  => $productos,
-        'success_url' => $web . 'index.php?p=carrito&session_id={CHECKOUT_SESSION_ID}',
-        'cancel_url'  => $web . 'index.php?p=carrito',
+        'mode'                => 'payment',
+        'locale'              => 'es',
+        'client_reference_id' => $id_pedido,
+        'metadata'            => ['pedido_id' => $id_pedido],
+        'line_items'          => [
+            ['price_data' => ['currency' => 'eur', 'unit_amount' => (int) round($productos * 100),
+                              'product_data' => ['name' => "Pedido #$id_pedido de Tio Pepe"]], 'quantity' => 1],
+            ['price_data' => ['currency' => 'eur', 'unit_amount' => (int) round($pedido['envio'] * 100),
+                              'product_data' => ['name' => 'Gastos de envío']], 'quantity' => 1],
+        ],
+        // Stripe vuelve aquí: si se paga, con ?pago=ok; si el cliente pulsa "Volver", con ?pago=cancelado
+        'success_url'         => $web . "index.php?p=carrito&pago=ok&pedido=$id_pedido",
+        'cancel_url'          => $web . "index.php?p=carrito&pago=cancelado&pedido=$id_pedido",
     ]);
-    if (isset($pago['error'])) {
-        return ['error' => 'No se ha podido iniciar el pago: ' . $pago['error']['message']];
+    if (isset($pago['error']) || empty($pago['url'])) {
+        return ['error' => 'No se ha podido iniciar el pago con Stripe: ' . ($pago['error']['message'] ?? 'respuesta no válida') . '.'];
     }
-    $_SESSION['pago_stripe'] = $pago['id']; // para comprobarlo cuando el cliente vuelva
+    // Se guarda el id del pago en el pedido: al volver se comprueba ESE pago, no uno que venga en la URL
+    ejecutar("UPDATE pedidos SET pago_stripe = ? WHERE id = ?", [$pago['id'], $id_pedido]);
     return ['url' => $pago['url']];
 }
 
 /**
- * Termina la compra cuando Stripe confirma el pago:
- *   1. descuenta las existencias de cada producto,
- *   2. guarda el pedido y sus productos,
- *   3. vacía el carrito y los cupones.
- * Todo va en una transacción: si de algún producto no quedan unidades suficientes,
- * no se guarda nada y devuelve false.
- * $total = lo que ha cobrado Stripe; $id_pago = el id del pago en Stripe.
+ * Comprueba en el servidor, preguntando a Stripe, si el pedido está pagado y actualiza el pedido:
+ *   - pagado y por el importe correcto -> estado_pago = 'pagado' y se vacía el carrito
+ *   - si no                            -> el pedido se anula (estado_pago = 'error') y se devuelve el stock
+ * Devuelve ['ok' => true/false, 'texto' => mensaje para el cliente].
  */
-function finalizar_compra(float $total, string $id_pago): bool
+function confirmar_pago_stripe(int $id_pedido): array
 {
-    global $conexion;
-    $lineas = obtener_lineas_carrito();
-    $id_usuario = $_SESSION['usuario']['id'];
-
-    $conexion->begin_transaction();
-
-    // 1. Existencias (solo se descuenta si quedan unidades suficientes)
-    foreach ($lineas as $linea) {
-        ejecutar("UPDATE productos SET existencias = existencias - ? WHERE id = ? AND existencias >= ?",
-                 [$linea['cantidad'], $linea['producto']['id'], $linea['cantidad']]);
-        if (consultar("SELECT ROW_COUNT() AS filas")[0]['filas'] != 1) { // ROW_COUNT() = filas cambiadas
-            $conexion->rollback();
-            return false;
-        }
+    // Solo un pedido del propio cliente, pagado con Stripe
+    $pedido = consultar("SELECT * FROM pedidos WHERE id = ? AND usuario_id = ? AND metodo_pago = 'stripe'",
+                        [$id_pedido, $_SESSION['usuario']['id']])[0] ?? null;
+    if (!$pedido || !$pedido['pago_stripe']) {
+        return ['ok' => false, 'texto' => 'No hemos encontrado ese pedido.'];
+    }
+    if ($pedido['estado_pago'] === 'pagado') { // por ejemplo, si se recarga la página
+        return ['ok' => true, 'texto' => "El pedido #$id_pedido ya estaba pagado. Puedes seguirlo en «Mi cuenta»."];
+    }
+    if ($pedido['estado_pago'] !== 'pendiente') {
+        return ['ok' => false, 'texto' => "El pedido #$id_pedido está anulado."];
     }
 
-    // 2. El pedido, con la dirección que tenga el cliente en "Mi cuenta", y sus productos
-    $direccion = consultar("SELECT direccion FROM usuarios WHERE id = ?", [$id_usuario])[0]['direccion'];
-    ejecutar("INSERT INTO pedidos (usuario_id, total, descuento, direccion, pago_stripe) VALUES (?, ?, ?, ?, ?)",
-             [$id_usuario, $total, obtener_descuento_total(), $direccion, $id_pago]);
-    $id_pedido = consultar("SELECT LAST_INSERT_ID() AS id")[0]['id']; // id del pedido recién creado
-    foreach ($lineas as $linea) {
-        ejecutar("INSERT INTO pedido_lineas (pedido_id, producto_id, nombre, precio, cantidad) VALUES (?, ?, ?, ?, ?)",
-                 [$id_pedido, $linea['producto']['id'], $linea['producto']['nombre'], $linea['precio'], $linea['cantidad']]);
+    $sesion = llamar_stripe('GET', 'checkout/sessions/' . urlencode($pedido['pago_stripe']));
+    $pagado = ($sesion['payment_status'] ?? '') === 'paid'
+           && ($sesion['amount_total'] ?? 0) === (int) round($pedido['total'] * 100)
+           && ($sesion['metadata']['pedido_id'] ?? '') == $id_pedido;
+
+    if ($pagado) {
+        ejecutar("UPDATE pedidos SET estado_pago = 'pagado' WHERE id = ? AND estado_pago = 'pendiente'", [$id_pedido]);
+        vaciar_carrito();
+        return ['ok' => true, 'texto' => "¡Pago recibido! Tu pedido #$id_pedido está confirmado. Se han cobrado "
+            . formatear_precio($pedido['total']) . ' (envío incluido).'];
     }
+    if (isset($sesion['error'])) {
+        // Stripe no responde: el pedido se queda pendiente para volver a comprobarlo
+        return ['ok' => false, 'texto' => 'No hemos podido comprobar el pago con Stripe. Recarga la página en unos segundos.'];
+    }
+    cancelar_pedido($id_pedido, 'error');
+    return ['ok' => false, 'texto' => 'Stripe no ha confirmado el pago, así que hemos anulado el pedido. Tu carrito sigue guardado.'];
+}
 
-    $conexion->commit();
-
-    // 3. Carrito vacío
-    $_SESSION['carrito'] = [];
-    $_SESSION['cupones'] = [];
-    return true;
+/** El cliente ha vuelto de Stripe sin pagar: se anula el pedido (si seguía pendiente) y se devuelve el stock. */
+function cancelar_pago_stripe(int $id_pedido): void
+{
+    $pedido = consultar("SELECT id FROM pedidos WHERE id = ? AND usuario_id = ? AND estado_pago = 'pendiente'",
+                        [$id_pedido, $_SESSION['usuario']['id']]);
+    if ($pedido) {
+        cancelar_pedido($id_pedido, 'cancelado');
+    }
 }
 
 
@@ -667,7 +892,7 @@ function finalizar_compra(float $total, string $id_pago): bool
    8. PEDIDOS
    ========================================================================== */
 
-/** Estados de un pedido y el color de su etiqueta (clases "badge" de Bootstrap). */
+/** Estados del envío de un pedido y el color de su etiqueta (clases "badge" de Bootstrap). */
 const ESTADOS_PEDIDO = [
     'pendiente' => 'warning',
     'enviado'   => 'info',
@@ -675,16 +900,86 @@ const ESTADOS_PEDIDO = [
     'cancelado' => 'danger',
 ];
 
-/** Productos de un pedido: nombre, precio por unidad y cantidad. */
+/*
+  Cambios de estado permitidos (así un pedido no puede volver atrás):
+    pendiente -> enviado o cancelado
+    enviado   -> entregado
+    entregado y cancelado son definitivos
+*/
+const SIGUIENTES_ESTADOS = [
+    'pendiente' => ['enviado', 'cancelado'],
+    'enviado'   => ['entregado'],
+    'entregado' => [],
+    'cancelado' => [],
+];
+
+/** Estados del pago: clave => [texto, color]. */
+const ESTADOS_PAGO = [
+    'pendiente' => ['Pendiente de pago', 'warning'],
+    'pagado'    => ['Pagado', 'success'],
+    'cancelado' => ['Pago cancelado', 'secondary'],
+    'error'     => ['Error en el pago', 'danger'],
+];
+
+/**
+ * Cambia el estado de un pedido desde el panel, solo si el cambio está permitido.
+ * Cancelar devuelve las unidades al stock. Devuelve el mensaje para el administrador.
+ */
+function cambiar_estado_pedido(int $id_pedido, string $nuevo): string
+{
+    $pedido = consultar("SELECT estado, estado_pago FROM pedidos WHERE id = ?", [$id_pedido])[0] ?? null;
+    if (!$pedido) {
+        return 'Ese pedido no existe.';
+    }
+    if (!in_array($nuevo, SIGUIENTES_ESTADOS[$pedido['estado']], true)) {
+        return "El pedido #$id_pedido no puede pasar de «{$pedido['estado']}» a «{$nuevo}».";
+    }
+    if ($nuevo === 'enviado' && $pedido['estado_pago'] !== 'pagado') {
+        return "El pedido #$id_pedido no se puede enviar: todavía no está pagado.";
+    }
+    if ($nuevo === 'cancelado') {
+        // Si el pago aún no se había hecho (Stripe pendiente), también se cancela el pago
+        cancelar_pedido($id_pedido, $pedido['estado_pago'] === 'pendiente' ? 'cancelado' : null);
+        return "Pedido #$id_pedido cancelado. Sus unidades han vuelto al stock.";
+    }
+    ejecutar("UPDATE pedidos SET estado = ? WHERE id = ?", [$nuevo, $id_pedido]);
+    return "Pedido #$id_pedido marcado como «{$nuevo}».";
+}
+
+/**
+ * Un pedido con el nombre de usuario del comprador, solo si quien lo pide puede verlo:
+ * su dueño o un administrador. Si no, null (así nadie puede ver un pedido ajeno cambiando el id de la URL).
+ */
+function obtener_pedido_si_permitido(int $id_pedido): ?array
+{
+    $pedido = consultar("SELECT pe.*, u.usuario, u.nombre AS nombre_cliente, u.email
+                         FROM pedidos pe JOIN usuarios u ON u.id = pe.usuario_id WHERE pe.id = ?", [$id_pedido])[0] ?? null;
+    if (!$pedido || !tiene_sesion_iniciada()) {
+        return null;
+    }
+    if (!es_admin() && $pedido['usuario_id'] != $_SESSION['usuario']['id']) {
+        return null;
+    }
+    return $pedido;
+}
+
+/** Productos de un pedido: id del producto, nombre, precio por unidad y cantidad. */
 function obtener_lineas_pedido(int $id_pedido): array
 {
-    return consultar("SELECT nombre, precio, cantidad FROM pedido_lineas WHERE pedido_id = ?", [$id_pedido]);
+    return consultar("SELECT producto_id, nombre, precio, cantidad FROM pedido_lineas WHERE pedido_id = ?", [$id_pedido]);
 }
 
 /** Etiqueta de color con el estado del pedido (Pendiente, Enviado...). */
 function mostrar_estado_pedido(string $estado): void
 {
     echo '<span class="badge badge-' . ESTADOS_PEDIDO[$estado] . ' px-2 py-1">' . ucfirst($estado) . '</span>';
+}
+
+/** Etiqueta de color con el estado del pago. */
+function mostrar_estado_pago(string $estado_pago): void
+{
+    [$texto, $color] = ESTADOS_PAGO[$estado_pago];
+    echo '<span class="badge badge-' . $color . ' px-2 py-1">' . $texto . '</span>';
 }
 
 
@@ -722,6 +1017,7 @@ function mostrar_boton_favorito(array $producto, string $clase, bool $con_texto 
     $favorito = es_favorito($producto['id']);
     ?>
     <form class="d-inline" action="index.php?p=favoritos" method="post">
+        <?= campo_csrf() ?>
         <input type="hidden" name="id" value="<?= (int) $producto['id'] ?>">
         <!-- Para volver a la misma página después de pulsar -->
         <input type="hidden" name="volver" value="<?= escapar_html($_SERVER['QUERY_STRING'] ?? '') ?>">

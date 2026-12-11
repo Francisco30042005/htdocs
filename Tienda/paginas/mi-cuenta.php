@@ -12,6 +12,13 @@ $id_usuario = $_SESSION['usuario']['id'];
 $accion = $_POST['accion_cuenta'] ?? '';
 $mensaje_cuenta = '';
 
+// Todos los formularios de esta página llevan el token de seguridad (CSRF).
+// Si falta o no coincide, no se hace nada.
+if ($accion !== '' && !tiene_token_csrf_valido()) {
+    $mensaje_cuenta = 'No se ha guardado nada porque la página había caducado. Vuelve a intentarlo.';
+    $accion = '';
+}
+
 // Cerrar sesión (lleva el token de seguridad para que un simple enlace no pueda cerrarla)
 if ($accion === 'salir' && tiene_token_csrf_valido()) {
     unset($_SESSION['usuario'], $_SESSION['token_csrf']);
@@ -25,12 +32,19 @@ $error_direccion = false;
 if ($accion === 'datos') {
     $direccion = trim($_POST['direccion'] ?? '');
     // La dirección puede quedar vacía (entonces no se puede pagar), pero si se escribe tiene que ser correcta
+    $email = strtolower(trim($_POST['email'] ?? ''));
     if ($direccion !== '' && !es_direccion_valida($direccion)) {
         $error_direccion = true;
         $mensaje_cuenta = 'No se han guardado los datos: la dirección de envío no tiene un formato correcto.';
+    } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $error_direccion = true; // para volver a enseñar lo escrito
+        $mensaje_cuenta = 'No se han guardado los datos: el correo electrónico no es válido.';
+    } elseif (consultar("SELECT id FROM usuarios WHERE email = ? AND id <> ?", [$email, $id_usuario])) {
+        $error_direccion = true;
+        $mensaje_cuenta = 'No se han guardado los datos: ese correo electrónico ya lo usa otra cuenta.';
     } else {
-        ejecutar("UPDATE usuarios SET nombre = ?, direccion = ?, telefono = ? WHERE id = ?",
-                 [trim($_POST['nombre'] ?? ''), $direccion, trim($_POST['telefono'] ?? ''), $id_usuario]);
+        ejecutar("UPDATE usuarios SET nombre = ?, email = ?, direccion = ?, telefono = ? WHERE id = ?",
+                 [trim($_POST['nombre'] ?? ''), $email, $direccion, trim($_POST['telefono'] ?? ''), $id_usuario]);
         $mensaje_cuenta = 'Datos guardados.';
     }
 
@@ -92,10 +106,11 @@ if ($error_anuncio !== '') {
 // Los avisos de error empiezan por "No ..." o "La/Las ..." (se pintan en rojo; los demás en azul)
 $mensaje_es_error = preg_match('/^(No|La|Las) /', $mensaje_cuenta) === 1;
 
-$yo = consultar("SELECT usuario, nombre, direccion, telefono FROM usuarios WHERE id = ?", [$id_usuario])[0];
+$yo = consultar("SELECT usuario, email, nombre, direccion, telefono FROM usuarios WHERE id = ?", [$id_usuario])[0];
 if ($error_direccion) {
     // Se vuelve a mostrar lo que había escrito, para que pueda corregirlo
     $yo['nombre'] = trim($_POST['nombre'] ?? '');
+    $yo['email'] = trim($_POST['email'] ?? '');
     $yo['direccion'] = trim($_POST['direccion'] ?? '');
     $yo['telefono'] = trim($_POST['telefono'] ?? '');
 }
@@ -152,9 +167,14 @@ mostrar_migas_de_pan([
                     <h5 class="mb-3">Mis datos</h5>
                     <form action="index.php?p=mi-cuenta" method="post">
                         <input type="hidden" name="accion_cuenta" value="datos">
+                        <?= campo_csrf() ?>
                         <div class="form-group">
                             <label>Usuario</label>
                             <input type="text" class="form-control" value="<?= escapar_html($yo['usuario']) ?>" disabled>
+                        </div>
+                        <div class="form-group">
+                            <label for="email">Correo electrónico</label>
+                            <input type="email" id="email" name="email" class="form-control" maxlength="100" required value="<?= escapar_html($yo['email'] ?? '') ?>">
                         </div>
                         <div class="form-group">
                             <label for="nombre">Nombre y apellidos</label>
@@ -184,6 +204,7 @@ mostrar_migas_de_pan([
                     <h5 class="mb-3">Cambiar contraseña</h5>
                     <form action="index.php?p=mi-cuenta" method="post">
                         <input type="hidden" name="accion_cuenta" value="contrasena">
+                        <?= campo_csrf() ?>
                         <div class="form-group">
                             <label for="actual">Contraseña actual</label>
                             <input type="password" id="actual" name="actual" class="form-control" required autocomplete="current-password">
@@ -213,7 +234,7 @@ mostrar_migas_de_pan([
                         <div class="table-responsive">
                             <table class="table table-light table-borderless table-hover mb-0">
                                 <thead class="thead-dark">
-                                    <tr><th>Pedido</th><th>Fecha</th><th>Productos</th><th class="text-right">Total</th><th>Estado</th></tr>
+                                    <tr><th>Pedido</th><th>Fecha</th><th>Productos</th><th class="text-right">Total</th><th>Estado</th><th>Pago</th><th></th></tr>
                                 </thead>
                                 <tbody>
                                     <?php foreach ($mis_pedidos as $pedido): ?>
@@ -230,6 +251,8 @@ mostrar_migas_de_pan([
                                         </td>
                                         <td class="align-middle text-right text-nowrap"><?= formatear_precio($pedido['total']) ?></td>
                                         <td class="align-middle"><?php mostrar_estado_pedido($pedido['estado']); ?></td>
+                                        <td class="align-middle"><?php mostrar_estado_pago($pedido['estado_pago']); ?></td>
+                                        <td class="align-middle"><a class="btn btn-sm btn-outline-dark" href="index.php?p=pedido&amp;id=<?= $pedido['id'] ?>">Ver</a></td>
                                     </tr>
                                     <?php endforeach; ?>
                                 </tbody>

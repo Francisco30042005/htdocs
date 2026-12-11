@@ -1,0 +1,84 @@
+==========================================================================
+ TIO PEPE - USUARIOS DE PRUEBA
+==========================================================================
+Datos FICTICIOS, solo para hacer pruebas en la tienda (http://localhost/Tienda/).
+Las contraseñas aparecen aquí sin cifrar; en la base de datos se guardan cifradas
+(password_hash). Se cargan con sql/startshop.sql.
+
+Para entrar: index.php?p=login, con el USUARIO o con el CORREO.
+Si una cuenta se bloquea (5 contraseñas mal seguidas), espera 15 minutos
+o vuelve a los datos iniciales con index.php?reinstalar_bd=1.
+
+--------------------------------------------------------------------------
+ 1) ADMINISTRADOR
+--------------------------------------------------------------------------
+  Id ............ 1
+  Rol ........... admin  (entra al panel de administración: index.php?p=admin)
+  Usuario ....... admin
+  Correo ........ admin@tiopepe.test
+  Contraseña .... Admin#2026
+  Nombre ........ Administración Tio Pepe
+  Dirección ..... Calle Ejemplo 123, 28001 Madrid
+  Teléfono ...... 910000001
+
+--------------------------------------------------------------------------
+ 2) CLIENTE
+--------------------------------------------------------------------------
+  Id ............ 2
+  Rol ........... cliente
+  Usuario ....... cliente
+  Correo ........ cliente@tiopepe.test
+  Contraseña .... Cliente#2026
+  Nombre ........ Cliente de Prueba
+  Dirección ..... Calle Mayor 1, 28013 Madrid
+  Teléfono ...... 600000001
+  Tiene ......... pedido #1 (entregado) y 2 favoritos
+
+--------------------------------------------------------------------------
+ 3) CLIENTE
+--------------------------------------------------------------------------
+  Id ............ 5
+  Rol ........... cliente
+  Usuario ....... cacahuete
+  Correo ........ cacahuete@tiopepe.test
+  Contraseña .... Cacahuete#2026
+  Nombre ........ Carlos Cacahuete
+  Dirección ..... Avenida de la Paz 23, 3º B, 41001 Sevilla
+  Teléfono ...... 600000005
+  Tiene ......... pedido #2 (enviado) y un anuncio aprobado
+
+--------------------------------------------------------------------------
+ 4) CLIENTE
+--------------------------------------------------------------------------
+  Id ............ 6
+  Rol ........... cliente
+  Usuario ....... ciruela
+  Correo ........ ciruela@tiopepe.test
+  Contraseña .... Ciruela#2026
+  Nombre ........ Clara Ciruela
+  Dirección ..... Plaza del Pilar 4, 50003 Zaragoza
+  Teléfono ...... 600000006
+  Tiene ......... pedido #3 (pendiente) y un anuncio pendiente de aprobar
+
+==========================================================================
+ OTROS DATOS PARA LAS PRUEBAS
+==========================================================================
+Cupones de descuento (en el carrito):
+  BIENVENIDA10 ... 10 %  (activo)
+  VERANO20 ....... 20 %  (activo)
+  BLACKFRIDAY30 .. 30 %  (desactivado: debe rechazarse)
+
+Pago con tarjeta (Stripe en modo pruebas, necesita config-stripe.php):
+  Tarjeta que se paga bien ......... 4242 4242 4242 4242
+  Tarjeta rechazada ................ 4000 0000 0000 0002
+  Fecha de caducidad ............... cualquier fecha futura (por ejemplo 12/30)
+  CVC .............................. cualquier número de 3 cifras (por ejemplo 123)
+
+Pago simulado: elige "Pago simulado (contra reembolso)" en el carrito; no necesita nada.
+
+Reglas para crear cuentas nuevas (registro):
+  - Usuario: de 3 a 50 caracteres (letras sin tildes, números, punto, guion o guion bajo).
+  - Correo: válido y que no use otra cuenta.
+  - Contraseña: mínimo 9 caracteres, con mayúscula, minúscula, número y carácter especial.
+  - Dirección (para comprar): tipo de vía + nombre + número [, piso], código postal + ciudad.
+    Ejemplos válidos: "Calle Mayor 12, 28013 Madrid"   "Avda. de la Paz 23, 3º B, 41001 Sevilla"

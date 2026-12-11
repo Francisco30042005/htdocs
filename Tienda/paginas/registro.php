@@ -11,10 +11,19 @@ if (tiene_sesion_iniciada()) {
 $errores_registro = [];
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $usuario = trim($_POST['usuario'] ?? '');
+    $email = strtolower(trim($_POST['email'] ?? ''));
     $contrasena = $_POST['contrasena'] ?? '';
 
     if (!preg_match('/^[A-Za-z0-9_.-]{3,50}$/', $usuario)) {
         $errores_registro[] = 'El usuario debe tener entre 3 y 50 caracteres: letras sin tildes, números, punto, guion o guion bajo.';
+    }
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($email) > 100) {
+        $errores_registro[] = 'Escribe un correo electrónico válido.';
+    } elseif (consultar("SELECT id FROM usuarios WHERE email = ?", [$email])) {
+        $errores_registro[] = 'Ya hay una cuenta con ese correo electrónico. Inicia sesión o usa otro.';
+    }
+    if (consultar("SELECT id FROM usuarios WHERE usuario = ?", [$usuario])) {
+        $errores_registro[] = 'Ese nombre de usuario ya está en uso. Elige otro.';
     }
     if (comprobar_contrasena($contrasena) !== '') {
         $errores_registro[] = comprobar_contrasena($contrasena);
@@ -29,14 +38,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$errores_registro) {
         // Falla si el nombre de usuario ya existe (la columna "usuario" es UNIQUE)
         // La contraseña se guarda cifrada (ver cifrar_contrasena en funciones.php)
-        if (ejecutar("INSERT INTO usuarios (usuario, contrasena, rol) VALUES (?, ?, 'cliente')", [$usuario, cifrar_contrasena($contrasena)])) {
+        // Las columnas usuario y email son UNIQUE: si otro se registra a la vez con los mismos, el INSERT falla
+        if (ejecutar("INSERT INTO usuarios (usuario, email, contrasena, rol) VALUES (?, ?, ?, 'cliente')", [$usuario, $email, cifrar_contrasena($contrasena)])) {
             session_regenerate_id(true);
             $id_nuevo = consultar("SELECT LAST_INSERT_ID() AS id")[0]['id']; // id del usuario recién creado
             $_SESSION['usuario'] = ['id' => $id_nuevo, 'usuario' => $usuario, 'rol' => 'cliente'];
             header('Location: ' . obtener_destino_tras_entrar());
             exit;
         }
-        $errores_registro[] = 'Ese nombre de usuario ya está en uso. Elige otro.';
+        $errores_registro[] = 'Ese usuario o ese correo ya están en uso. Elige otros.';
     }
 }
 
@@ -71,6 +81,11 @@ mostrar_migas_de_pan([
                                    minlength="3" maxlength="50" pattern="[A-Za-z0-9_.\-]{3,50}"
                                    title="Entre 3 y 50 caracteres: letras sin tildes, números, punto, guion o guion bajo"
                                    autocomplete="username" value="<?= escapar_html($_POST['usuario'] ?? '') ?>">
+                        </div>
+                        <div class="form-group">
+                            <label for="email">Correo electrónico</label>
+                            <input type="email" class="form-control" id="email" name="email" required maxlength="100"
+                                   autocomplete="email" value="<?= escapar_html($_POST['email'] ?? '') ?>">
                         </div>
                         <div class="form-group">
                             <label for="contrasena">Contraseña</label>

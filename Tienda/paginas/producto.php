@@ -12,6 +12,10 @@ if ($producto_detalle && isset($_POST['accion_resena'])) {
         header('Location: index.php?p=login');
         exit;
     }
+    if (!tiene_token_csrf_valido()) { // formulario sin el token de seguridad: no se guarda
+        header('Location: ' . obtener_url_producto($producto_detalle) . '#resenas');
+        exit;
+    }
     $id = $producto_detalle['id'];
     $puntuacion = (int) ($_POST['puntuacion'] ?? 0);
     $comentario = trim($_POST['comentario'] ?? '');
@@ -26,7 +30,12 @@ if ($producto_detalle && isset($_POST['accion_resena'])) {
     exit;
 }
 
+if (!$producto_detalle) {
+    http_response_code(404); // producto inexistente: "no encontrado"
+}
+
 if ($producto_detalle) {
+    $existencias = (int) $producto_detalle['existencias'];
     $detalle_rebajado = tiene_precio_rebajado($producto_detalle);
     $detalle_imagen = obtener_imagen_producto($producto_detalle);
     $relacionados = obtener_productos(limite: 8, excluir: $producto_detalle['id']);
@@ -100,11 +109,25 @@ mostrar_migas_de_pan([
                             <h3 class="font-weight-semi-bold mb-0"><?= formatear_precio($producto_detalle['precio']) ?></h3>
                         <?php endif; ?>
                     </div>
+                    <!-- Disponibilidad (existencias de la base de datos) -->
+                    <p class="mb-3">
+                        <?php if ($existencias === 0): ?>
+                            <span class="badge badge-danger px-2 py-1"><i class="fa fa-times mr-1"></i>Agotado</span>
+                        <?php elseif ($existencias <= 5): ?>
+                            <span class="badge badge-warning px-2 py-1"><i class="fa fa-exclamation mr-1"></i>¡Últimas unidades! Quedan <?= $existencias ?></span>
+                        <?php else: ?>
+                            <span class="badge badge-success px-2 py-1"><i class="fa fa-check mr-1"></i>En stock (<?= $existencias ?> unidades)</span>
+                        <?php endif; ?>
+                    </p>
                     <!-- Descripción -->
                     <p class="mb-4"><?= nl2br(escapar_html($producto_detalle['descripcion'])) ?></p>
 
+                    <?php if ($existencias === 0): ?>
+                        <p class="text-muted mb-4">Este producto no está disponible ahora mismo. Guárdalo en favoritos y vuelve pronto.</p>
+                    <?php else: ?>
                     <form class="d-flex align-items-center mb-4 pt-2" action="index.php?p=carrito" method="post">
                         <input type="hidden" name="accion" value="anadir">
+                        <?= campo_csrf() ?>
                         <input type="hidden" name="id" value="<?= (int) $producto_detalle['id'] ?>">
                         <div class="input-group quantity mr-3" style="width: 130px;">
                             <div class="input-group-btn">
@@ -112,7 +135,8 @@ mostrar_migas_de_pan([
                                     <i class="fa fa-minus"></i>
                                 </button>
                             </div>
-                            <input type="text" id="inputQuantity" name="cantidad" class="form-control bg-secondary border-0 text-center" value="1">
+                            <input type="text" id="inputQuantity" name="cantidad" class="form-control bg-secondary border-0 text-center" value="1"
+                                   inputmode="numeric" pattern="[0-9]+" title="Un número entre 1 y <?= $existencias ?>">
                             <div class="input-group-btn">
                                 <button class="btn btn-primary btn-plus" type="button">
                                     <i class="fa fa-plus"></i>
@@ -121,6 +145,7 @@ mostrar_migas_de_pan([
                         </div>
                         <button class="btn btn-primary px-3" type="submit"><i class="fa fa-shopping-cart mr-1"></i> Añadir al carrito</button>
                     </form>
+                    <?php endif; ?>
                     <div class="mb-4">
                         <?php mostrar_boton_favorito($producto_detalle, 'btn btn-outline-dark px-3', true); ?>
                     </div>
@@ -147,6 +172,7 @@ mostrar_migas_de_pan([
                                 <?php if ($detalle_rebajado): ?>
                                     <li class="list-group-item px-0 bg-transparent"><strong>Precio rebajado:</strong> <?= formatear_precio($producto_detalle['precio_rebajado']) ?></li>
                                 <?php endif; ?>
+                                <li class="list-group-item px-0 bg-transparent"><strong>Disponibilidad:</strong> <?= $existencias ? $existencias . ' unidades' : 'agotado' ?></li>
                                 <li class="list-group-item px-0 bg-transparent"><strong>Valoración:</strong> <?= number_format((float) $producto_detalle['valoracion'], 1) ?> / 5</li>
                             </ul>
                         </div>
@@ -192,6 +218,7 @@ mostrar_migas_de_pan([
                             <?php if (tiene_sesion_iniciada()): ?>
                                 <form action="index.php?p=informacion-producto&amp;id=<?= (int) $producto_detalle['id'] ?>" method="post">
                                     <input type="hidden" name="accion_resena" value="guardar">
+                                    <?= campo_csrf() ?>
                                     <input type="hidden" name="producto_id" value="<?= (int) $producto_detalle['id'] ?>">
                                     <div class="form-group">
                                         <label for="puntuacion">Tu puntuación *</label>

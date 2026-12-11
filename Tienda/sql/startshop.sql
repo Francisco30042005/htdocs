@@ -20,8 +20,11 @@
 --   abre http://localhost/Tienda/index.php?reinstalar_bd=1
 --
 -- Usuarios de prueba (las contraseñas se guardan cifradas), entran por index.php?p=login
---   Administrador  admin / admin1234     -> panel de administración
---   Cliente        cliente / cliente1234 -> tienda
+-- con el usuario o con el correo. Todos los datos están en usuarios_prueba.txt:
+--   Administrador  admin     / Admin#2026      (admin@tiopepe.test)     -> panel de administración
+--   Cliente        cliente   / Cliente#2026    (cliente@tiopepe.test)   -> tienda
+--   Cliente        cacahuete / Cacahuete#2026  (cacahuete@tiopepe.test)
+--   Cliente        ciruela   / Ciruela#2026    (ciruela@tiopepe.test)
 -- =====================================================================
 
 SET NAMES utf8mb4;
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS `productos` (
 CREATE TABLE IF NOT EXISTS `usuarios` (
   `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `usuario` varchar(50) NOT NULL UNIQUE,
+  `email` varchar(100) DEFAULT NULL UNIQUE,
   `contrasena` varchar(255) NOT NULL,
   `rol` enum('admin','cliente') NOT NULL DEFAULT 'cliente',
   `nombre` varchar(100) DEFAULT NULL,
@@ -86,17 +90,26 @@ CREATE TABLE IF NOT EXISTS `resenas` (
   CONSTRAINT `fk_resenas_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
--- Compras pagadas con Stripe. De cada producto se guarda el nombre y el precio pagado,
--- por si luego cambia o se borra.
+-- Pedidos de los clientes. De cada producto (pedido_lineas) se guarda el nombre y el precio
+-- pagado, por si luego cambia o se borra del catálogo.
+--   total        lo cobrado: productos - descuento de cupones (%) + gastos de envío
+--   estado       el envío: pendiente -> enviado -> entregado (o cancelado)
+--   metodo_pago  simulado (pago contra reembolso de prueba) o stripe (tarjeta, modo pruebas)
+--   estado_pago  pendiente (esperando a Stripe), pagado, cancelado (el cliente volvió sin pagar) o error
+--   pago_stripe  id del pago en Stripe (cs_test_...), para comprobarlo en el servidor
 CREATE TABLE IF NOT EXISTS `pedidos` (
   `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `usuario_id` int(10) UNSIGNED NOT NULL,
   `fecha` datetime NOT NULL DEFAULT current_timestamp(),
   `total` decimal(10,2) UNSIGNED NOT NULL,
   `descuento` int(10) UNSIGNED NOT NULL DEFAULT 0,
+  `envio` decimal(10,2) UNSIGNED NOT NULL DEFAULT 10.00,
   `direccion` varchar(200) DEFAULT NULL,
   `estado` enum('pendiente','enviado','entregado','cancelado') NOT NULL DEFAULT 'pendiente',
+  `metodo_pago` enum('simulado','stripe') NOT NULL DEFAULT 'simulado',
+  `estado_pago` enum('pendiente','pagado','cancelado','error') NOT NULL DEFAULT 'pagado',
   `pago_stripe` varchar(100) DEFAULT NULL,
+  KEY `idx_pedidos_usuario` (`usuario_id`),
   CONSTRAINT `fk_pedidos_usuario` FOREIGN KEY (`usuario_id`) REFERENCES `usuarios` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
@@ -137,6 +150,20 @@ CREATE TABLE IF NOT EXISTS `anuncios` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 
+-- Mensajes del formulario de Conócenos. Se guardan siempre (aunque el correo no esté
+-- configurado) y el administrador los ve en la pestaña "Mensajes" del panel.
+CREATE TABLE IF NOT EXISTS `consultas` (
+  `id` int(10) UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  `nombre` varchar(40) NOT NULL,
+  `apellidos` varchar(80) NOT NULL,
+  `telefono` varchar(30) NOT NULL,
+  `email` varchar(100) NOT NULL,
+  `comentarios` text DEFAULT NULL,
+  `fecha` datetime NOT NULL DEFAULT current_timestamp(),
+  `atendida` tinyint(1) NOT NULL DEFAULT 0
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+
 -- =====================================================================
 -- 2. COLUMNAS AÑADIDAS A TABLAS QUE YA EXISTÍAN
 --    (para las bases de datos creadas con versiones anteriores de este archivo)
@@ -147,7 +174,18 @@ ALTER TABLE `usuarios`
   ADD COLUMN IF NOT EXISTS `direccion` varchar(200) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS `telefono` varchar(20) DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS `intentos_fallidos` int(10) UNSIGNED NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS `bloqueado_hasta` datetime DEFAULT NULL;
+  ADD COLUMN IF NOT EXISTS `bloqueado_hasta` datetime DEFAULT NULL,
+  ADD COLUMN IF NOT EXISTS `email` varchar(100) DEFAULT NULL AFTER `usuario`,
+  ADD UNIQUE KEY IF NOT EXISTS `email` (`email`);
+
+ALTER TABLE `pedidos`
+  ADD COLUMN IF NOT EXISTS `envio` decimal(10,2) UNSIGNED NOT NULL DEFAULT 10.00 AFTER `descuento`,
+  ADD COLUMN IF NOT EXISTS `metodo_pago` enum('simulado','stripe') NOT NULL DEFAULT 'simulado' AFTER `estado`,
+  ADD COLUMN IF NOT EXISTS `estado_pago` enum('pendiente','pagado','cancelado','error') NOT NULL DEFAULT 'pagado' AFTER `metodo_pago`,
+  ADD KEY IF NOT EXISTS `idx_pedidos_usuario` (`usuario_id`);
+
+-- Los pedidos antiguos que se pagaron con Stripe se marcan como tales
+UPDATE `pedidos` SET `metodo_pago` = 'stripe' WHERE `pago_stripe` IS NOT NULL AND `metodo_pago` = 'simulado';
 
 -- La valoración ya no se guarda (se calcula con las reseñas): se quita la columna antigua si existe
 ALTER TABLE `productos` DROP COLUMN IF EXISTS `valoracion`;
@@ -186,11 +224,31 @@ INSERT IGNORE INTO `productos` (`id`, `referencia`, `nombre`, `precio`, `precio_
 (21, 'COD-19', 'Cepillo de dientes eléctrico recargable', 39.90, 29.90, 24, 'Cepillo de dientes eléctrico sónico que elimina mucha más placa que un cepillo manual. Tiene tres modos de limpieza y un temporizador que te avisa cuando llevas los dos minutos recomendados por los dentistas.\n\nCaracterísticas:\n- Tecnología sónica de alta frecuencia\n- 3 modos: limpieza, blanqueamiento y encías sensibles\n- Temporizador de 2 minutos con aviso cada 30 segundos\n- Batería de hasta 3 semanas con carga por USB\n- Incluye 2 cabezales y estuche de viaje', 5),
 (22, 'COD-20', 'Chanclas de playa', 12.99, NULL, 50, 'Chanclas ligeras con plantilla acolchada y tira suave en forma de V que no roza entre los dedos. La suela antideslizante agarra bien en mojado, así que son ideales para la playa, la piscina y las duchas del gimnasio.\n\nCaracterísticas:\n- Plantilla acolchada\n- Tira suave que no roza\n- Suela antideslizante, también en mojado\n- Secado rápido\n- Tallas de la 36 a la 46', 1);
 
-INSERT IGNORE INTO `usuarios` (`id`, `usuario`, `contrasena`, `rol`) VALUES
-(1, 'admin', '$2y$10$t54ANPg6PPUNIpXITSONQOmG6rQzMoQw/xhCbHlHLYbDvlQJlVhOu', 'admin'),
-(2, 'cliente', '$2y$10$feN0h6tHpZlNNKzBJbQMDO5GJS845JRKZZ4ldZLu.m87CIIprjKo.', 'cliente'),
-(5, 'cacahuete', '$2y$10$zeqtmourE1gM0y/QKSIuFu/UKwDlvrwmnSl.yW2zD9xO.obmaJpw2', 'cliente'),
-(6, 'ciruela', '$2y$10$dj797GBKgbxlUDXkdQyamO2tkPqrKz1hoQtLkJo1LggJEosh1gyg2', 'cliente');
+-- Usuarios de prueba. Contraseñas (cifradas con password_hash): Admin#2026, Cliente#2026,
+-- Cacahuete#2026 y Ciruela#2026. Cumplen la política de contraseñas y las direcciones tienen el
+-- formato que exige la tienda para poder comprar. Ver usuarios_prueba.txt.
+INSERT IGNORE INTO `usuarios` (`id`, `usuario`, `email`, `contrasena`, `rol`, `nombre`, `direccion`, `telefono`) VALUES
+(1, 'admin', 'admin@tiopepe.test', '$2y$10$lLJjrapZgQO4oVHdbbr3kuoiZt8VRkUdNnmQcir7TdlY6Ld2phrZS', 'admin', 'Administración Tio Pepe', 'Calle Ejemplo 123, 28001 Madrid', '910000001'),
+(2, 'cliente', 'cliente@tiopepe.test', '$2y$10$QZ543qjzDCJW0vp/Gg5M6eA3O44uKg8cX8O1eLdKKoIWBYOFrTA3K', 'cliente', 'Cliente de Prueba', 'Calle Mayor 1, 28013 Madrid', '600000001'),
+(5, 'cacahuete', 'cacahuete@tiopepe.test', '$2y$10$KGSVdmjPk1Mj/wjWsGknJu1kpRJzeOvgdizanc5mY5k0c18rBYyja', 'cliente', 'Carlos Cacahuete', 'Avenida de la Paz 23, 3º B, 41001 Sevilla', '600000005'),
+(6, 'ciruela', 'ciruela@tiopepe.test', '$2y$10$I8rzRmzbQ8ts39PwYz5lIO37pUCmrrWyzs6qs9Kc1fbypmri0LVxW', 'cliente', 'Clara Ciruela', 'Plaza del Pilar 4, 50003 Zaragoza', '600000006');
+
+-- En las bases de datos que ya tenían estos usuarios (de versiones anteriores de este archivo),
+-- se les ponen los mismos datos de prueba. Solo afecta a estas 4 cuentas de prueba
+-- (se reconocen por su id y su nombre de usuario); el resto de usuarios no se toca.
+-- UPDATE IGNORE: si un correo ya lo usa otra cuenta, esa fila se deja como estaba.
+UPDATE IGNORE `usuarios` SET `email` = 'admin@tiopepe.test', `contrasena` = '$2y$10$lLJjrapZgQO4oVHdbbr3kuoiZt8VRkUdNnmQcir7TdlY6Ld2phrZS',
+  `nombre` = 'Administración Tio Pepe', `direccion` = 'Calle Ejemplo 123, 28001 Madrid', `telefono` = '910000001',
+  `intentos_fallidos` = 0, `bloqueado_hasta` = NULL WHERE `id` = 1 AND `usuario` = 'admin';
+UPDATE IGNORE `usuarios` SET `email` = 'cliente@tiopepe.test', `contrasena` = '$2y$10$QZ543qjzDCJW0vp/Gg5M6eA3O44uKg8cX8O1eLdKKoIWBYOFrTA3K',
+  `nombre` = 'Cliente de Prueba', `direccion` = 'Calle Mayor 1, 28013 Madrid', `telefono` = '600000001',
+  `intentos_fallidos` = 0, `bloqueado_hasta` = NULL WHERE `id` = 2 AND `usuario` = 'cliente';
+UPDATE IGNORE `usuarios` SET `email` = 'cacahuete@tiopepe.test', `contrasena` = '$2y$10$KGSVdmjPk1Mj/wjWsGknJu1kpRJzeOvgdizanc5mY5k0c18rBYyja',
+  `nombre` = 'Carlos Cacahuete', `direccion` = 'Avenida de la Paz 23, 3º B, 41001 Sevilla', `telefono` = '600000005',
+  `intentos_fallidos` = 0, `bloqueado_hasta` = NULL WHERE `id` = 5 AND `usuario` = 'cacahuete';
+UPDATE IGNORE `usuarios` SET `email` = 'ciruela@tiopepe.test', `contrasena` = '$2y$10$I8rzRmzbQ8ts39PwYz5lIO37pUCmrrWyzs6qs9Kc1fbypmri0LVxW',
+  `nombre` = 'Clara Ciruela', `direccion` = 'Plaza del Pilar 4, 50003 Zaragoza', `telefono` = '600000006',
+  `intentos_fallidos` = 0, `bloqueado_hasta` = NULL WHERE `id` = 6 AND `usuario` = 'ciruela';
 
 INSERT IGNORE INTO `cupones` (`codigo`, `porcentaje`, `activo`) VALUES
 ('BIENVENIDA10', 10, 1),
@@ -258,6 +316,10 @@ INSERT IGNORE INTO `pedido_lineas` (`id`, `pedido_id`, `producto_id`, `nombre`, 
 INSERT IGNORE INTO `favoritos` (`usuario_id`, `producto_id`) VALUES
 (2, 3),
 (2, 15);
+
+INSERT IGNORE INTO `consultas` (`id`, `nombre`, `apellidos`, `telefono`, `email`, `comentarios`, `fecha`, `atendida`) VALUES
+(1, 'Lucía', 'García Pérez', '611222333', 'lucia@ejemplo.test', '¿Tenéis la consola PlayStation 5 en color negro?', '2026-11-25 09:30:00', 1),
+(2, 'Pedro', 'Martín López', '622333444', 'pedro@ejemplo.test', 'Quería saber cuánto tarda en llegar un pedido a Canarias.', '2026-11-28 18:10:00', 0);
 
 INSERT IGNORE INTO `anuncios` (`id`, `usuario_id`, `titulo`, `texto`, `imagen`, `enlace`, `estado`, `fecha`) VALUES
 (1, 1, 'Black Friday en Tio Pepe', 'Hasta un 30 % de descuento en productos seleccionados. ¡Corre, que vuelan!', 'img/offer-1.jpg', 'index.php?p=rebajados', 'aprobado', '2026-11-20 10:00:00'),

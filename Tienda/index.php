@@ -69,6 +69,7 @@ $paginas = [
     'login'                => ['login.php',           'Acceder'],
     'registro'             => ['registro.php',        'Crear cuenta'],
     'mi-cuenta'            => ['mi-cuenta.php',       'Mi cuenta'],
+    'pedido'               => ['pedido.php',          'Pedido'],
     'favoritos'            => ['favoritos.php',       'Mis favoritos'],
     'privacidad'           => ['privacidad.php',      'Política de privacidad'],
     'cookies'              => ['cookies.php',         'Política de cookies'],

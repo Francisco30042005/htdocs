@@ -14,6 +14,10 @@ if (!tiene_sesion_iniciada()) {
 $id_usuario = $_SESSION['usuario']['id'];
 
 // ---- Botón del corazón ----
+if (isset($_POST['id']) && !tiene_token_csrf_valido()) {
+    header('Location: index.php?p=favoritos'); // sin el token de seguridad (CSRF) no se cambia nada
+    exit;
+}
 if (isset($_POST['id'])) {
     $id_producto = (int) $_POST['id'];
     if (es_favorito($id_producto)) {

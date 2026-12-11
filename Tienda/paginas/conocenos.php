@@ -1,10 +1,11 @@
 <?php
 /*
   CONÓCENOS (index.php?p=conocenos): formulario de contacto y mapa.
-  Al enviar el formulario:
-    1. Llega un correo a la tienda (CORREO_DESTINO) con el mensaje. Al pulsar "Responder"
-       se le contesta directamente a quien lo escribió.
-    2. Quien lo escribió (el remitente) recibe una copia como confirmación.
+  Al enviar el formulario (validado en el servidor):
+    1. La consulta se GUARDA en la tabla consultas (el administrador la ve en Administración > Mensajes).
+    2. Si el correo está configurado (config-correo.php), llega un correo a la tienda (CORREO_DESTINO);
+       al pulsar "Responder" se contesta directamente a quien lo escribió. Y quien lo escribió
+       (el remitente) recibe una copia como confirmación.
     3. Se va a la página "Mensaje enviado".
   Los correos se envían con Gmail: ver config-correo.ejemplo.php y el apartado 11 de funciones.php.
 */
@@ -20,27 +21,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($nombre === '' || $apellidos === '' || $telefono === '' || !$correo) {
         $error_envio = 'Revisa los datos: todos los campos con * son obligatorios y el correo electrónico debe ser válido.';
+    } elseif (mb_strlen($nombre) > 40 || mb_strlen($apellidos) > 80 || mb_strlen($telefono) > 30 || mb_strlen($correo) > 100 || mb_strlen($comentarios) > 2000) {
+        $error_envio = 'Algún campo es demasiado largo.';
+    } elseif (!preg_match('/^\+?[0-9 ]{9,15}$/', $telefono)) {
+        $error_envio = 'El teléfono solo puede tener números (y un + al principio), entre 9 y 15 cifras.';
     } elseif (time() - ($_SESSION['ultimo_mensaje'] ?? 0) < 60) {
-        // Máximo un mensaje por minuto: así nadie puede usar la tienda para mandar correos en masa
+        // Máximo un mensaje por minuto: así nadie puede usar la tienda para mandar mensajes en masa
         $error_envio = 'Acabas de enviarnos un mensaje. Espera un minuto antes de enviar otro.';
-    } elseif (!correo_configurado()) {
-        $error_envio = 'El envío de mensajes no está configurado todavía (falta config-correo.php). Escríbenos a info@tiendatiopepe.es.';
     } else {
-        $datos = "Nombre: $nombre $apellidos\nTeléfono: $telefono\nCorreo: $correo\n\nComentarios:\n$comentarios\n";
+        // 1. Se guarda la consulta
+        ejecutar("INSERT INTO consultas (nombre, apellidos, telefono, email, comentarios) VALUES (?, ?, ?, ?, ?)",
+                 [$nombre, $apellidos, $telefono, $correo, $comentarios]);
+        $_SESSION['ultimo_mensaje'] = time();
+        $_SESSION['copia_enviada'] = false;
 
-        // 1. A la tienda. "Responder" contesta a quien escribió.
-        $enviado = enviar_correo(CORREO_DESTINO, "Nuevo mensaje de $nombre $apellidos (Tio Pepe)",
-                                 "Mensaje recibido desde el formulario de Conócenos:\n\n" . $datos, $correo);
-        if ($enviado) {
-            // 2. Copia para el remitente
-            enviar_correo($correo, 'Hemos recibido tu mensaje - Tio Pepe',
-                          "Hola, $nombre:\n\nGracias por escribirnos. Hemos recibido tu mensaje y te responderemos lo antes posible.\n\n"
-                          . "Esta es una copia de lo que nos has enviado:\n\n" . $datos . "\nUn saludo,\nEl equipo de Tio Pepe");
-            $_SESSION['ultimo_mensaje'] = time();
-            header('Location: index.php?p=solicitud-recibida');
-            exit;
+        // 2. Correos (solo si hay cuenta de Gmail configurada)
+        if (correo_configurado()) {
+            $datos = "Nombre: $nombre $apellidos\nTeléfono: $telefono\nCorreo: $correo\n\nComentarios:\n$comentarios\n";
+            // A la tienda. "Responder" contesta a quien escribió.
+            $enviado = enviar_correo(CORREO_DESTINO, "Nuevo mensaje de $nombre $apellidos (Tio Pepe)",
+                                     "Mensaje recibido desde el formulario de Conócenos:\n\n" . $datos, $correo);
+            // Copia para el remitente
+            if ($enviado) {
+                $_SESSION['copia_enviada'] = enviar_correo($correo, 'Hemos recibido tu mensaje - Tio Pepe',
+                    "Hola, $nombre:\n\nGracias por escribirnos. Hemos recibido tu mensaje y te responderemos lo antes posible.\n\n"
+                    . "Esta es una copia de lo que nos has enviado:\n\n" . $datos . "\nUn saludo,\nEl equipo de Tio Pepe");
+            }
         }
-        $error_envio = 'No se ha podido enviar el mensaje. Inténtalo de nuevo más tarde.';
+        header('Location: index.php?p=solicitud-recibida');
+        exit;
     }
 }
 
